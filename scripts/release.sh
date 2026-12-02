@@ -1,0 +1,220 @@
+#!/usr/bin/env bash
+# Phát hành AutoSync (theo kiểu scripts/release.sh của vgo):
+#   test → tăng version → commit + tag → build Linux (.deb/.rpm/.AppImage), Windows (.exe),
+#   macOS (.app.zip, build trên Mac qua SSH), Android (.apk) → push → GitHub Release.
+#
+#   scripts/release.sh [patch|minor|major|vX.Y.Z] [--dry-run] [--no-apk] [--no-mac] [--no-win] [-y]
+#
+#   patch (mặc định) 0.1.0 → 0.1.1 · minor → 0.2.0 · major → 1.0.0 · hoặc ghi rõ vX.Y.Z
+#   --dry-run  chỉ build + kiểm từ cây làm việc hiện tại; không commit, tag, push, đăng gì
+#   --no-apk   không build APK Android
+#   --no-mac   không build bản macOS (Mac tắt / không SSH được)
+#   --no-win   không build bản Windows
+#   -y         không hỏi xác nhận
+#
+# Ghi chú phát hành: nếu CHANGELOG.md có mục "## vX.Y.Z" thì dùng làm nội dung release,
+# không có thì GitHub tự sinh từ danh sách commit.
+set -euo pipefail
+
+REPO=oh-my-oops/auto-sync
+MAC_HOST=${MAC_HOST:-thawng@100.92.73.101}
+CONF=src-tauri/tauri.conf.json
+
+RED='\033[0;31m' GREEN='\033[0;32m' YELLOW='\033[1;33m' CYAN='\033[0;36m' NC='\033[0m'
+info() { echo -e "${CYAN}▸${NC} $*"; }
+ok()   { echo -e "${GREEN}✓${NC} $*"; }
+warn() { echo -e "${YELLOW}!${NC} $*"; }
+fail() { echo -e "${RED}✗${NC} $*" >&2; exit 1; }
+
+BUMP=patch DRY=0 NO_APK=0 NO_MAC=0 NO_WIN=0 YES=0
+for a in "$@"; do
+  case "$a" in
+    patch|minor|major|v[0-9]*.[0-9]*.[0-9]*) BUMP=$a ;;
+    --dry-run) DRY=1 ;;
+    --no-apk) NO_APK=1 ;;
+    --no-mac) NO_MAC=1 ;;
+    --no-win) NO_WIN=1 ;;
+    -y)       YES=1 ;;
+    *) fail "Tham số lạ: $a (xem đầu file scripts/release.sh)" ;;
+  esac
+done
+
+cd "$(git rev-parse --show-toplevel)"
+export PATH="$PATH:$HOME/.cargo/bin"
+
+# ── Kiểm tra trước ───────────────────────────────────────────────────
+for c in git cargo bun jq; do
+  command -v "$c" >/dev/null || fail "Thiếu lệnh: $c"
+done
+(( NO_WIN )) || command -v cargo-xwin >/dev/null ||
+  fail "Thiếu cargo-xwin để build bản Windows (cargo install --locked cargo-xwin), hoặc chạy với --no-win"
+(( NO_APK )) || [[ -f ~/.config/autosync/release.jks ]] ||
+  fail "Thiếu khoá ký APK ~/.config/autosync/release.jks (bản cài sẵn trên máy sẽ không cập nhật được nếu đổi khoá), hoặc chạy với --no-apk"
+(( NO_MAC )) || ssh -o BatchMode=yes -o ConnectTimeout=10 "$MAC_HOST" true 2>/dev/null ||
+  fail "Không SSH được vào Mac ($MAC_HOST), hoặc chạy với --no-mac"
+if (( ! DRY )); then
+  command -v gh >/dev/null || fail "Thiếu gh (GitHub CLI)"
+  gh auth status >/dev/null 2>&1 || fail "gh chưa đăng nhập: gh auth login"
+  [[ $(git rev-parse --abbrev-ref HEAD) == main ]] || fail "Phải đứng ở nhánh main"
+  if [[ -n $(git status --porcelain --untracked-files=no) ]]; then
+    git status --short --untracked-files=no
+    fail "Còn thay đổi chưa commit (file ở trên). Commit hoặc stash trước."
+  fi
+  git fetch -q origin main
+  git merge-base --is-ancestor origin/main HEAD || fail "main đang thiếu commit của origin/main: git pull trước"
+fi
+
+# ── Tính version ─────────────────────────────────────────────────────
+APP_VER=$(jq -r .version "$CONF")
+LATEST_TAG=$(git tag -l 'v*' --sort=-v:refname | head -1)
+if [[ -z $LATEST_TAG && $BUMP == patch ]]; then
+  NUM=$APP_VER   # bản phát hành đầu tiên: giữ version hiện tại
+else
+  BASE=$(printf '%s\n%s\n' "${LATEST_TAG#v}" "$APP_VER" | grep . | sort -V | tail -1)
+  IFS=. read -r MA MI PA <<<"$BASE"
+  case "$BUMP" in
+    patch) NUM="$MA.$MI.$((PA + 1))" ;;
+    minor) NUM="$MA.$((MI + 1)).0" ;;
+    major) NUM="$((MA + 1)).0.0" ;;
+    v*)    NUM=${BUMP#v} ;;
+  esac
+fi
+NEW=v$NUM
+if (( ! DRY )); then
+  git rev-parse -q --verify "refs/tags/$NEW" >/dev/null && fail "Tag $NEW đã có"
+  [[ -z $(git ls-remote --tags origin "refs/tags/$NEW") ]] || fail "Tag $NEW đã có trên origin"
+fi
+# Android versionCode do Tauri tự tính từ version: major*1000000 + minor*1000 + patch.
+IFS=. read -r VMA VMI VPA <<<"$NUM"
+CODE=$((VMA * 1000000 + VMI * 1000 + VPA))
+
+echo
+echo -e "  ${CYAN}Kế hoạch phát hành${NC}$( ((DRY)) && echo ' (chạy thử, không đăng gì)')"
+echo    "  ─────────────────────────────────────"
+echo -e "  Version:  ${LATEST_TAG:-chưa có tag} (app $APP_VER) → ${GREEN}$NEW${NC}  (Android versionCode $CODE)"
+echo    "  GitHub:   https://github.com/$REPO/releases/tag/$NEW"
+echo    "  Linux:    .deb .rpm .AppImage"
+echo    "  Windows:  $( ((NO_WIN)) && echo bỏ qua || echo .exe)"
+echo    "  macOS:    $( ((NO_MAC)) && echo bỏ qua || echo ".app.zip (build trên $MAC_HOST)")"
+echo    "  Android:  $( ((NO_APK)) && echo bỏ qua || echo .apk)"
+echo    "  ─────────────────────────────────────"
+if (( ! YES )); then
+  read -rp "Làm tiếp? (y/N) " r
+  [[ $r =~ ^[Yy]$ ]] || exit 0
+fi
+
+# ── Test ─────────────────────────────────────────────────────────────
+info "Chạy scripts/test.sh…"
+scripts/test.sh >/tmp/autosync-release-test.log 2>&1 || fail "Test lỗi, xem /tmp/autosync-release-test.log"
+ok "Test qua"
+
+# ── Tăng version, commit, tag (huỷ lại nếu bước sau lỗi trước khi push) ──
+PUSHED=0 TAGGED=0 COMMITTED=0
+rollback() {
+  (( TAGGED && ! PUSHED )) || return 0
+  warn "Có lỗi trước khi push: xoá tag $NEW$( ((COMMITTED)) && echo ' và bỏ commit phát hành') (thay đổi version vẫn giữ trong cây làm việc)."
+  git tag -d "$NEW" >/dev/null 2>&1 || true
+  (( COMMITTED )) && git reset -q --soft HEAD~1 || true
+}
+trap rollback EXIT
+
+if (( ! DRY )); then
+  if [[ $NUM != "$APP_VER" ]]; then
+    python3 - "$NUM" <<'PY'
+import json, re, sys
+v = sys.argv[1]
+def sub(path, pat, rep, count=1):
+    s = open(path).read()
+    s2, n = re.subn(pat, rep, s, count=count, flags=re.M)
+    assert n == count, f"{path}: không tìm thấy chỗ ghi version"
+    open(path, "w").write(s2)
+sub("src-tauri/tauri.conf.json", r'^(  "version": )"[^"]*"', rf'\g<1>"{v}"')
+sub("src-tauri/Cargo.toml", r'^(version = )"[^"]*"', rf'\g<1>"{v}"')
+sub("src-tauri/Cargo.lock", r'(name = "autosync-app"\nversion = )"[^"]*"', rf'\g<1>"{v}"')
+sub("ui/package.json", r'^(  "version": )"[^"]*"', rf'\g<1>"{v}"')
+PY
+    git add src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock ui/package.json
+    git commit -q -m "Release $NEW"
+    COMMITTED=1
+  fi
+  git tag -a "$NEW" -m "AutoSync $NEW"
+  TAGGED=1
+  ok "Tag $NEW$( ((COMMITTED)) && echo ' + commit đổi version') (chưa push)"
+fi
+
+# ── Build ────────────────────────────────────────────────────────────
+OUT=dist/$NEW
+rm -rf "$OUT" && mkdir -p "$OUT"
+ASSETS=()
+LOG=$OUT/build.log
+
+info "Build Linux (.deb .rpm .AppImage)…"
+(cd ui && bun install --frozen-lockfile) >>"$LOG" 2>&1
+(cd src-tauri && bunx @tauri-apps/cli@2 build --bundles deb,rpm,appimage) >>"$LOG" 2>&1 ||
+  fail "Build Linux lỗi, xem $LOG"
+B=src-tauri/target/release/bundle
+for f in "$B"/deb/*_"$NUM"_*.deb "$B"/rpm/*-"$NUM"-*.rpm "$B"/appimage/*_"$NUM"_*.AppImage; do
+  [[ -f $f ]] || fail "Không thấy gói Linux $f"
+  ext=${f##*.}
+  dst=$OUT/AutoSync-$NEW-linux-x86_64.$ext
+  cp "$f" "$dst" && ASSETS+=("$dst")
+done
+ok "Linux: ${#ASSETS[@]} gói"
+
+if (( ! NO_WIN )); then
+  info "Build Windows (cargo-xwin)…"
+  scripts/build-windows.sh "$OUT/AutoSync-$NEW-windows-x64.exe" >>"$LOG" 2>&1 || fail "Build Windows lỗi, xem $LOG"
+  ASSETS+=("$OUT/AutoSync-$NEW-windows-x64.exe")
+  ok "Windows: AutoSync-$NEW-windows-x64.exe"
+fi
+
+if (( ! NO_MAC )); then
+  info "Build macOS trên $MAC_HOST (vài phút)…"
+  scripts/build-macos.sh --zip "$OUT/AutoSync-$NEW-macos-arm64.zip" "$MAC_HOST" >>"$LOG" 2>&1 ||
+    fail "Build macOS lỗi, xem $LOG"
+  ASSETS+=("$OUT/AutoSync-$NEW-macos-arm64.zip")
+  ok "macOS: AutoSync-$NEW-macos-arm64.zip"
+fi
+
+if (( ! NO_APK )); then
+  info "Build APK Android (vài phút)…"
+  scripts/build-android.sh --no-install >>"$LOG" 2>&1 || fail "Build APK lỗi, xem $LOG"
+  BT=$(ls -d "${ANDROID_HOME:-$HOME/Android/Sdk}"/build-tools/* | sort -V | tail -1)
+  WANT=$( ((DRY)) && echo "$APP_VER" || echo "$NUM")
+  BADGING=$("$BT/aapt2" dump badging dist-android/AutoSync-arm64.apk 2>/dev/null)
+  [[ $BADGING == *"versionName='$WANT'"* ]] || fail "APK vừa build không phải bản $WANT"
+  cp dist-android/AutoSync-arm64.apk "$OUT/AutoSync-$NEW-android-arm64.apk"
+  ASSETS+=("$OUT/AutoSync-$NEW-android-arm64.apk")
+  ok "Android: AutoSync-$NEW-android-arm64.apk"
+fi
+
+(cd "$OUT" && sha256sum AutoSync-* >SHA256SUMS)
+ASSETS+=("$OUT/SHA256SUMS")
+
+if (( DRY )); then
+  trap - EXIT
+  echo
+  ok "Chạy thử xong, không đăng gì. File ở $OUT:"
+  ls -lh "$OUT" | tail -n +2
+  exit 0
+fi
+
+# ── Push + GitHub Release ────────────────────────────────────────────
+info "Push main + tag $NEW…"
+git push -q origin main
+git push -q origin "$NEW"
+PUSHED=1
+trap - EXIT
+
+NOTES=$OUT/notes.md
+if [[ -f CHANGELOG.md ]]; then
+  awk -v h="## $NEW" 'index($0, h) == 1 {on = 1; next} on && /^## v/ {exit} on' CHANGELOG.md >"$NOTES"
+fi
+NOTE_ARGS=(--generate-notes)
+[[ -s $NOTES ]] && NOTE_ARGS=(--notes-file "$NOTES")
+gh release create "$NEW" "${ASSETS[@]}" --repo "$REPO" --title "AutoSync $NEW" "${NOTE_ARGS[@]}"
+ok "GitHub Release $NEW"
+
+echo
+echo -e "  ${GREEN}Phát hành $NEW xong${NC}"
+echo    "  Release:  https://github.com/$REPO/releases/tag/$NEW"

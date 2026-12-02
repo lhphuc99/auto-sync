@@ -7,3 +7,5 @@ src-tauri/gen/android/.gradle/
 *.part
 .DS_Store
 dist-android/
+/dist/
+src-tauri/gen/schemas/
