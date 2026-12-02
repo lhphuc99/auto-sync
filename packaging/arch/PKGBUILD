@@ -1,0 +1,16 @@
+# Arch package for pkg.ohmyoops.org: repackages the release .deb (same binary).
+pkgname=auto-sync
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Clipboard & file sync between your devices (macOS, Linux, Windows, Android)"
+arch=(x86_64)
+url="https://github.com/oh-my-oops/auto-sync"
+license=(unknown)
+depends=(webkit2gtk-4.1 gtk3 libayatana-appindicator)
+options=(!strip !debug)
+source=("AutoSync-v$pkgver-linux-x86_64.deb")
+sha256sums=(SKIP)
+
+package() {
+  bsdtar -xf data.tar.gz -C "$pkgdir"
+}

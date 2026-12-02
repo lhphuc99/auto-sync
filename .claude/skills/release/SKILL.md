@@ -26,6 +26,8 @@ Run in parallel:
   answer, else offer `--no-mac`. `MAC_HOST=user@host` lives only in that local file, never in git.
 - `~/.config/autosync/release.jks` exists. Never change the signing key: installed apps only
   update when the APK is signed with the same key. Never print `keystore.pass`.
+- Package repo (skip with `--no-pkg`): GPG key "oh-my-oops packages" on this machine,
+  `~/.config/oh-my-oops/r2.env` readable (never print it), `~/Projects/vgo/packaging` present.
 - On the CachyOS PC, turn crash logging on before any cargo build (PPM memory
   "cachyos-hard-crash-2026-11-27-crash-logging").
 
@@ -69,12 +71,14 @@ commit by itself; fix and rerun.
 - `gh release view vX.Y.Z --repo oh-my-oops/auto-sync --json assets,body` → assets
   `AutoSync-vX.Y.Z-linux-x86_64.{deb,rpm,AppImage}`, `-windows-x64.exe`, `-macos-arm64.zip`,
   `-android-arm64.apk`, `SHA256SUMS`; body is the CHANGELOG section.
-- The script already checked the APK's `versionName`.
+- The script already checked the APK's `versionName`, installed every distro package in a
+  container, and checked that the apt index on pkg.ohmyoops.org lists the new version.
 
 ## Final report
 
 Short: tag, release URL, asset list with sizes, and how to install:
-- Linux: `.deb` / `.rpm` / `.AppImage`.
+- Linux: from https://pkg.ohmyoops.org (`pacman -Syu` / `apt upgrade` / `dnf upgrade` once the
+  repo is added), or the `.deb` / `.rpm` / `.AppImage` from the release page.
 - Windows: run the `.exe`; allow it through the firewall when Windows asks.
 - macOS: unzip, move to Applications, then `xattr -dr com.apple.quarantine /Applications/AutoSync.app`
   (the app is not signed by Apple).

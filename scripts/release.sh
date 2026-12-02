@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # Phát hành AutoSync (theo kiểu scripts/release.sh của vgo):
 #   test → tăng version → commit + tag → build Linux (.deb/.rpm/.AppImage), Windows (.exe),
-#   macOS (.app.zip, build trên Mac qua SSH), Android (.apk) → push → GitHub Release.
+#   macOS (.app.zip, build trên Mac qua SSH), Android (.apk) → push → GitHub Release
+#   → kho chung https://pkg.ohmyoops.org (pacman + apt + dnf, scripts/publish-pkgs.sh).
 #
-#   scripts/release.sh [patch|minor|major|vX.Y.Z] [--dry-run] [--no-apk] [--no-mac] [--no-win] [-y]
+#   scripts/release.sh [patch|minor|major|vX.Y.Z] [--dry-run] [--no-apk] [--no-mac] [--no-win] [--no-pkg] [-y]
 #
 #   patch (mặc định) 0.1.0 → 0.1.1 · minor → 0.2.0 · major → 1.0.0 · hoặc ghi rõ vX.Y.Z
 #   --dry-run  chỉ build + kiểm từ cây làm việc hiện tại; không commit, tag, push, đăng gì
 #   --no-apk   không build APK Android
 #   --no-mac   không build bản macOS (Mac tắt / không SSH được)
 #   --no-win   không build bản Windows
+#   --no-pkg   không đưa gói Linux lên kho pkg.ohmyoops.org
 #   -y         không hỏi xác nhận
 #
 # Ghi chú phát hành: nếu CHANGELOG.md có mục "## vX.Y.Z" thì dùng làm nội dung release,
@@ -28,7 +30,7 @@ ok()   { echo -e "${GREEN}✓${NC} $*"; }
 warn() { echo -e "${YELLOW}!${NC} $*"; }
 fail() { echo -e "${RED}✗${NC} $*" >&2; exit 1; }
 
-BUMP=patch DRY=0 NO_APK=0 NO_MAC=0 NO_WIN=0 YES=0
+BUMP=patch DRY=0 NO_APK=0 NO_MAC=0 NO_WIN=0 NO_PKG=0 YES=0
 for a in "$@"; do
   case "$a" in
     patch|minor|major|v[0-9]*.[0-9]*.[0-9]*) BUMP=$a ;;
@@ -36,6 +38,7 @@ for a in "$@"; do
     --no-apk) NO_APK=1 ;;
     --no-mac) NO_MAC=1 ;;
     --no-win) NO_WIN=1 ;;
+    --no-pkg) NO_PKG=1 ;;
     -y)       YES=1 ;;
     *) fail "Tham số lạ: $a (xem đầu file scripts/release.sh)" ;;
   esac
@@ -56,6 +59,15 @@ done
   fail "Chưa đặt MAC_HOST=user@host trong ~/.config/autosync/release.env, hoặc chạy với --no-mac"
 (( NO_MAC )) || ssh -o BatchMode=yes -o ConnectTimeout=10 "$MAC_HOST" true 2>/dev/null ||
   fail "Không SSH được vào Mac ($MAC_HOST), hoặc chạy với --no-mac"
+if (( ! NO_PKG )); then
+  command -v makepkg >/dev/null || fail "Thiếu makepkg để dựng gói Arch, hoặc chạy với --no-pkg"
+  command -v podman >/dev/null || command -v docker >/dev/null ||
+    fail "Cần podman hoặc docker để cài thử gói từng distro, hoặc chạy với --no-pkg"
+  OMO=${OMO_PACKAGING:-$HOME/Projects/vgo/packaging}
+  gpg --list-secret-keys "$(cat "$OMO/repo/signing-key.fpr" 2>/dev/null)" >/dev/null 2>&1 ||
+    fail "Không có khoá GPG ký kho (hoặc không thấy $OMO), hoặc chạy với --no-pkg"
+  (( DRY )) || [[ -r ~/.config/oh-my-oops/r2.env ]] || fail "Thiếu ~/.config/oh-my-oops/r2.env (khoá R2), hoặc chạy với --no-pkg"
+fi
 if (( ! DRY )); then
   command -v gh >/dev/null || fail "Thiếu gh (GitHub CLI)"
   gh auth status >/dev/null 2>&1 || fail "gh chưa đăng nhập: gh auth login"
@@ -101,6 +113,7 @@ echo    "  Linux:    .deb .rpm .AppImage"
 echo    "  Windows:  $( ((NO_WIN)) && echo bỏ qua || echo .exe)"
 echo    "  macOS:    $( ((NO_MAC)) && echo bỏ qua || echo ".app.zip (build trên $MAC_HOST)")"
 echo    "  Android:  $( ((NO_APK)) && echo bỏ qua || echo .apk)"
+echo    "  Kho gói:  $( ((NO_PKG)) && echo bỏ qua || echo "pkg.ohmyoops.org (arch, ubuntu24.04/26.04, debian13, fedora45)")"
 echo    "  ─────────────────────────────────────"
 if (( ! YES )); then
   read -rp "Làm tiếp? (y/N) " r
@@ -195,6 +208,12 @@ fi
 (cd "$OUT" && sha256sum AutoSync-* >SHA256SUMS)
 ASSETS+=("$OUT/SHA256SUMS")
 
+if (( ! NO_PKG )); then
+  info "Dựng gói distro + cài thử trong container…"
+  scripts/publish-pkgs.sh "$NEW" --dry-run >>"$LOG" 2>&1 || fail "Gói distro lỗi, xem $LOG"
+  ok "Gói distro cài thử được"
+fi
+
 if (( DRY )); then
   trap - EXIT
   echo
@@ -218,6 +237,12 @@ NOTE_ARGS=(--generate-notes)
 [[ -s $NOTES ]] && NOTE_ARGS=(--notes-file "$NOTES")
 gh release create "$NEW" "${ASSETS[@]}" --repo "$REPO" --title "AutoSync $NEW" "${NOTE_ARGS[@]}"
 ok "GitHub Release $NEW"
+
+if (( ! NO_PKG )); then
+  info "Đưa gói lên kho pkg.ohmyoops.org…"
+  scripts/publish-pkgs.sh "$NEW" >>"$LOG" 2>&1 || fail "Đẩy kho lỗi, xem $LOG (GitHub Release đã xong)"
+  ok "Kho https://pkg.ohmyoops.org có auto-sync $NUM"
+fi
 
 echo
 echo -e "  ${GREEN}Phát hành $NEW xong${NC}"
