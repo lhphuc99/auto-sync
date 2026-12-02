@@ -39,15 +39,15 @@ fn hello_marks_peer_online_with_route() {
 #[test]
 fn lan_is_preferred_over_tailscale() {
     let r = PeerRegistry::new();
-    r.on_hello(sa("100.92.73.101:47820"), &hello("a"), "tailscale");
-    assert_eq!(r.best_addr("a"), Some(sa("100.92.73.101:47820")));
+    r.on_hello(sa("100.64.0.2:47820"), &hello("a"), "tailscale");
+    assert_eq!(r.best_addr("a"), Some(sa("100.64.0.2:47820")));
     assert_eq!(r.view("a").unwrap().via, Some(Via::Tailscale));
-    r.on_hello(sa("192.168.98.40:47820"), &hello("a"), "broadcast");
-    assert_eq!(r.best_addr("a"), Some(sa("192.168.98.40:47820")));
+    r.on_hello(sa("192.168.1.40:47820"), &hello("a"), "broadcast");
+    assert_eq!(r.best_addr("a"), Some(sa("192.168.1.40:47820")));
     assert_eq!(r.view("a").unwrap().via, Some(Via::Lan));
     // Tailscale seen again later: LAN still wins.
-    r.on_hello(sa("100.92.73.101:47820"), &hello("a"), "tailscale");
-    assert_eq!(r.best_addr("a"), Some(sa("192.168.98.40:47820")));
+    r.on_hello(sa("100.64.0.2:47820"), &hello("a"), "tailscale");
+    assert_eq!(r.best_addr("a"), Some(sa("192.168.1.40:47820")));
 }
 
 #[test]

@@ -32,7 +32,7 @@ fn config_missing_fields_fall_back_to_defaults() {
 #[test]
 fn tailscale_ipv4_range_is_classified() {
     assert_eq!(Via::of(ip("100.64.0.1")), Via::Tailscale);
-    assert_eq!(Via::of(ip("100.114.237.34")), Via::Tailscale);
+    assert_eq!(Via::of(ip("100.64.0.3")), Via::Tailscale);
     assert_eq!(Via::of(ip("100.127.255.254")), Via::Tailscale);
 }
 
@@ -40,7 +40,7 @@ fn tailscale_ipv4_range_is_classified() {
 fn addresses_outside_tailscale_are_lan() {
     assert_eq!(Via::of(ip("100.63.255.255")), Via::Lan);
     assert_eq!(Via::of(ip("100.128.0.1")), Via::Lan);
-    assert_eq!(Via::of(ip("192.168.98.40")), Via::Lan);
+    assert_eq!(Via::of(ip("192.168.1.40")), Via::Lan);
     assert_eq!(Via::of(ip("10.0.0.5")), Via::Lan);
     assert_eq!(Via::of(ip("fe80::1")), Via::Lan);
 }

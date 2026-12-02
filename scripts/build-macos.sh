@@ -3,11 +3,14 @@
 # The UI is built here (the Mac has no bun); the Mac needs Rust + cargo-tauri.
 # Usage: scripts/build-macos.sh [user@host]          build + install on the Mac
 #        scripts/build-macos.sh --zip OUT.zip [host]  build, zip the .app here, no install
+# The host defaults to MAC_HOST, read from ~/.config/autosync/release.env if set there.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ZIP=
 if [ "${1:-}" = "--zip" ]; then ZIP="$2"; shift 2; fi
-HOST="${1:-thawng@100.92.73.101}"
+[ -f ~/.config/autosync/release.env ] && . ~/.config/autosync/release.env
+HOST="${1:-${MAC_HOST:-}}"
+[ -n "$HOST" ] || { echo "No Mac host: pass user@host or set MAC_HOST in ~/.config/autosync/release.env" >&2; exit 1; }
 REMOTE='~/autosync-build'
 
 (cd ui && bun install --frozen-lockfile && bun run build)

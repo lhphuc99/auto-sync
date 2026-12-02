@@ -33,7 +33,7 @@ export function AddByIpDialog({ onClose, onAdded }: { onClose: () => void; onAdd
           </span>
         </div>
         <div style={{ fontSize: 17, fontWeight: 600 }}>Thêm bằng IP</div>
-        <div className="muted small">Địa chỉ LAN hoặc Tailscale của máy kia, ví dụ 192.168.1.20 hoặc 100.74.55.81:47820</div>
+        <div className="muted small">Địa chỉ LAN hoặc Tailscale của máy kia, ví dụ 192.168.1.20 hoặc 100.64.0.1:47820</div>
         <input
           className="input mono"
           style={{ width: "100%", marginTop: 16, textAlign: "center" }}

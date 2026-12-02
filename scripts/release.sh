@@ -17,7 +17,9 @@
 set -euo pipefail
 
 REPO=oh-my-oops/auto-sync
-MAC_HOST=${MAC_HOST:-thawng@100.92.73.101}
+# Máy Mac để build bản macOS: MAC_HOST=user@host, đặt trong ~/.config/autosync/release.env.
+[[ -f ~/.config/autosync/release.env ]] && . ~/.config/autosync/release.env
+MAC_HOST=${MAC_HOST:-}
 CONF=src-tauri/tauri.conf.json
 
 RED='\033[0;31m' GREEN='\033[0;32m' YELLOW='\033[1;33m' CYAN='\033[0;36m' NC='\033[0m'
@@ -50,6 +52,8 @@ done
   fail "Thiếu cargo-xwin để build bản Windows (cargo install --locked cargo-xwin), hoặc chạy với --no-win"
 (( NO_APK )) || [[ -f ~/.config/autosync/release.jks ]] ||
   fail "Thiếu khoá ký APK ~/.config/autosync/release.jks (bản cài sẵn trên máy sẽ không cập nhật được nếu đổi khoá), hoặc chạy với --no-apk"
+(( NO_MAC )) || [[ -n $MAC_HOST ]] ||
+  fail "Chưa đặt MAC_HOST=user@host trong ~/.config/autosync/release.env, hoặc chạy với --no-mac"
 (( NO_MAC )) || ssh -o BatchMode=yes -o ConnectTimeout=10 "$MAC_HOST" true 2>/dev/null ||
   fail "Không SSH được vào Mac ($MAC_HOST), hoặc chạy với --no-mac"
 if (( ! DRY )); then

@@ -17,8 +17,8 @@ fn sa(s: &str) -> SocketAddr {
 #[test]
 fn new_identity_at_same_address_replaces_old_stranger() {
     let r = PeerRegistry::new();
-    r.on_hello(sa("192.168.98.129:47820"), &hello("old", "LG V40"), "mdns");
-    assert!(r.on_hello(sa("192.168.98.129:47820"), &hello("new", "LG V40"), "mdns"));
+    r.on_hello(sa("192.168.1.129:47820"), &hello("old", "LG V40"), "mdns");
+    assert!(r.on_hello(sa("192.168.1.129:47820"), &hello("new", "LG V40"), "mdns"));
     let names: Vec<_> = r.snapshot().into_iter().map(|p| p.device_id).collect();
     assert_eq!(names, vec!["new".to_string()]);
     assert!(r.view("old").is_none(), "stranger with no address left is dropped");
@@ -28,8 +28,8 @@ fn new_identity_at_same_address_replaces_old_stranger() {
 fn paired_device_keeps_entry_but_loses_taken_address() {
     let r = PeerRegistry::new();
     r.set_paired(PeerInfo { device_id: "old".into(), name: "LG V40".into(), platform: Platform::Android }, true);
-    r.on_hello(sa("192.168.98.129:47820"), &hello("old", "LG V40"), "known");
-    r.on_hello(sa("192.168.98.129:47820"), &hello("new", "LG V40"), "mdns");
+    r.on_hello(sa("192.168.1.129:47820"), &hello("old", "LG V40"), "known");
+    r.on_hello(sa("192.168.1.129:47820"), &hello("new", "LG V40"), "mdns");
     let old = r.view("old").unwrap();
     assert!(old.paired);
     assert!(!old.online, "its address now answers as another device");
@@ -39,7 +39,7 @@ fn paired_device_keeps_entry_but_loses_taken_address() {
 #[test]
 fn strangers_expire_when_they_stop_announcing() {
     let r = PeerRegistry::new();
-    r.on_hello(sa("192.168.98.50:47820"), &hello("x", "Phone"), "broadcast");
+    r.on_hello(sa("192.168.1.50:47820"), &hello("x", "Phone"), "broadcast");
     let now = now_millis();
     assert_eq!(r.snapshot_at(now).len(), 1);
     assert!(r.snapshot_at(now + STRANGER_TTL_MS + 1).is_empty());
@@ -49,6 +49,6 @@ fn strangers_expire_when_they_stop_announcing() {
 fn paired_devices_never_expire_from_the_list() {
     let r = PeerRegistry::new();
     r.set_paired(PeerInfo { device_id: "p".into(), name: "Mac".into(), platform: Platform::Macos }, true);
-    r.on_hello(sa("100.92.73.101:47820"), &hello("p", "Mac"), "known");
+    r.on_hello(sa("100.64.0.2:47820"), &hello("p", "Mac"), "known");
     assert_eq!(r.snapshot_at(now_millis() + STRANGER_TTL_MS * 10).len(), 1);
 }

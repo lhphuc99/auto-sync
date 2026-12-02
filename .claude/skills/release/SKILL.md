@@ -22,7 +22,8 @@ Run in parallel:
 - `git status --short --untracked-files=no` → must be empty. Work in progress is the user's;
   never commit or stash it on their behalf — ask.
 - `gh auth status`.
-- `ssh -o BatchMode=yes thawng@100.92.73.101 true` → the Mac must answer, else offer `--no-mac`.
+- `. ~/.config/autosync/release.env && ssh -o BatchMode=yes "$MAC_HOST" true` → the Mac must
+  answer, else offer `--no-mac`. `MAC_HOST=user@host` lives only in that local file, never in git.
 - `~/.config/autosync/release.jks` exists. Never change the signing key: installed apps only
   update when the APK is signed with the same key. Never print `keystore.pass`.
 - On the CachyOS PC, turn crash logging on before any cargo build (PPM memory

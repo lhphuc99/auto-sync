@@ -41,7 +41,7 @@ fn qr_payload_roundtrip() {
     let q = PairQr {
         device_id: "ab".repeat(32),
         name: "Máy Linux".into(),
-        addresses: vec!["192.168.1.2:47820".parse().unwrap(), "100.74.55.81:47820".parse().unwrap()],
+        addresses: vec!["192.168.1.2:47820".parse().unwrap(), "100.64.0.1:47820".parse().unwrap()],
     };
     let s = encode_qr(&q);
     assert!(s.starts_with("autosync:"));
