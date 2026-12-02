@@ -1,0 +1,8 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Base application theme. -->
+    <style name="Theme.autosync_app" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:windowBackground">@color/autosync_bg</item>
+        <item name="android:statusBarColor">@color/autosync_bg</item>
+        <item name="android:navigationBarColor">@color/autosync_bg</item>
+    </style>
+</resources>

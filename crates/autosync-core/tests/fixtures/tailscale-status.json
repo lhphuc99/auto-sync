@@ -1,0 +1,50 @@
+{
+  "Version": "1.104.7",
+  "BackendState": "Running",
+  "TailscaleIPs": ["100.74.55.81", "fd7a:115c:a1e0::aa01"],
+  "Self": {
+    "ID": "n1",
+    "HostName": "my-linux",
+    "DNSName": "my-linux.example-tailnet.ts.net.",
+    "OS": "linux",
+    "TailscaleIPs": ["100.74.55.81", "fd7a:115c:a1e0::aa01"],
+    "Online": true
+  },
+  "MagicDNSSuffix": "example-tailnet.ts.net",
+  "Peer": {
+    "nodekey:aaa": {
+      "ID": "n2",
+      "HostName": "macbook",
+      "DNSName": "macbook.example-tailnet.ts.net.",
+      "OS": "macOS",
+      "TailscaleIPs": ["100.92.73.101", "fd7a:115c:a1e0::bb02"],
+      "Online": true,
+      "Relay": "office",
+      "LastSeen": "0001-01-01T00:00:00Z"
+    },
+    "nodekey:bbb": {
+      "ID": "n3",
+      "HostName": "lenovo-tb-j716f",
+      "DNSName": "lenovo-tb-j716f.example-tailnet.ts.net.",
+      "OS": "android",
+      "TailscaleIPs": ["100.114.237.34"],
+      "Online": true
+    },
+    "nodekey:ccc": {
+      "ID": "n4",
+      "HostName": "window-pc",
+      "DNSName": "window-pc.example-tailnet.ts.net.",
+      "OS": "windows",
+      "TailscaleIPs": ["100.102.180.14", "fd7a:115c:a1e0::cc03"],
+      "Online": false,
+      "LastSeen": "2026-11-11T08:00:00Z"
+    },
+    "nodekey:ddd": {
+      "ID": "n5",
+      "HostName": "no-ips",
+      "DNSName": "",
+      "OS": "linux",
+      "Online": true
+    }
+  }
+}

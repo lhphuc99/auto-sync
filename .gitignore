@@ -1,0 +1,9 @@
+/target
+**/target
+node_modules/
+ui/dist/
+src-tauri/gen/android/app/build/
+src-tauri/gen/android/.gradle/
+*.part
+.DS_Store
+dist-android/
