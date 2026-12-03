@@ -5,16 +5,65 @@ use std::time::Duration;
 
 use autosync_core::client::{Client, ClientError};
 use autosync_core::identity::Identity;
-use autosync_core::pairing::{decode_qr, encode_qr, pair_code, PairQr};
-use autosync_core::Event;
+use autosync_core::pairing::{
+    decode_qr, encode_qr, pair_code, pair_commitment, parse_nonce, PairFinishBody, PairQr, PairRevealBody, PairStartBody,
+    MAX_PENDING_PER_IP,
+};
+use autosync_core::{Event, Hello, Platform};
 use common::*;
+use serde_json::Value;
 
 const T: Duration = Duration::from_secs(5);
+const SHORT: Duration = Duration::from_millis(300);
 
-fn outsider() -> (tempfile::TempDir, Client) {
+/// A device that is not paired with anyone, driven by hand.
+struct Outsider {
+    _dir: tempfile::TempDir,
+    id: String,
+    client: Client,
+}
+
+fn outsider() -> Outsider {
     let dir = tempfile::tempdir().unwrap();
-    let id = Identity::load_or_create(dir.path()).unwrap();
-    (dir, Client::new(id, Duration::from_secs(3)))
+    let identity = Identity::load_or_create(dir.path()).unwrap();
+    Outsider { id: identity.device_id.clone(), client: Client::new(identity, Duration::from_secs(3)), _dir: dir }
+}
+
+impl Outsider {
+    fn hello(&self, name: &str) -> Hello {
+        Hello { device_id: self.id.clone(), name: name.into(), platform: Platform::Linux, version: "2/test".into(), port: 9, addresses: vec![] }
+    }
+
+    async fn post<B: serde::Serialize>(&self, addr: SocketAddr, path: &str, body: &B) -> (u16, Value) {
+        let r = self.client.request(addr, None, "POST", path, Some(serde_json::to_vec(body).unwrap())).await.expect("request");
+        (r.status, serde_json::from_slice(&r.body).unwrap_or(Value::Null))
+    }
+
+    /// `start`: returns (session, commitment).
+    async fn start(&self, addr: SocketAddr) -> (String, String) {
+        let (status, v) = self.post(addr, "/v1/pair/start", &PairStartBody { hello: self.hello("outsider") }).await;
+        assert_eq!(status, 200, "{v}");
+        (v["session"].as_str().unwrap().to_string(), v["commitment"].as_str().unwrap().to_string())
+    }
+
+    async fn reveal(&self, addr: SocketAddr, session: &str, nonce: &[u8; 32]) -> (u16, Value) {
+        self.post(addr, "/v1/pair/reveal", &PairRevealBody { session: session.into(), nonce: hex::encode(nonce) }).await
+    }
+
+    async fn finish(&self, addr: SocketAddr, session: &str, confirmed: bool) -> (u16, Value) {
+        self.post(addr, "/v1/pair/finish", &PairFinishBody { session: session.into(), confirmed }).await
+    }
+}
+
+async fn pair_request(t: &mut TestNode) -> (String, String) {
+    let ev = t.wait_for(|e| matches!(e, Event::PairRequest { .. }), T).await.expect("pair request shown");
+    let Event::PairRequest { session, code, .. } = ev else { unreachable!() };
+    (session, code)
+}
+
+async fn pair_result(t: &mut TestNode) -> bool {
+    let ev = t.wait_for(|e| matches!(e, Event::PairResult { .. }), T).await.expect("pair result");
+    matches!(ev, Event::PairResult { ok: true, .. })
 }
 
 fn client_of(t: &TestNode) -> Client {
@@ -26,14 +75,32 @@ async fn status(c: &Client, addr: SocketAddr, method: &str, path: &str) -> u16 {
 }
 
 #[test]
-fn pair_code_is_symmetric_six_digits() {
-    let a = "aa".repeat(32);
-    let b = "bb".repeat(32);
-    let c1 = pair_code(&a, &b);
-    assert_eq!(c1, pair_code(&b, &a));
-    assert_eq!(c1.len(), 6);
-    assert!(c1.chars().all(|c| c.is_ascii_digit()));
-    assert_ne!(c1, pair_code(&a, &"cc".repeat(32)));
+fn pair_code_is_six_digits_and_depends_on_every_input() {
+    let (a, b) = ("aa".repeat(32), "bb".repeat(32));
+    let (n1, n2) = ([1u8; 32], [2u8; 32]);
+    let code = pair_code(&a, &b, &n1, &n2);
+    assert_eq!(code.len(), 6);
+    assert!(code.chars().all(|c| c.is_ascii_digit()));
+    assert_eq!(code, pair_code(&a, &b, &n1, &n2), "both sides compute the same code");
+    // Fingerprints are public: the code must not be computable from them alone.
+    assert_ne!(code, pair_code(&a, &b, &[3u8; 32], &n2), "initiator nonce");
+    assert_ne!(code, pair_code(&a, &b, &n1, &[3u8; 32]), "responder nonce");
+    assert_ne!(code, pair_code(&a, &"cc".repeat(32), &n1, &n2), "responder certificate");
+    assert_ne!(code, pair_code(&"cc".repeat(32), &b, &n1, &n2), "initiator certificate");
+    assert_ne!(code, pair_code(&b, &a, &n1, &n2), "roles");
+}
+
+#[test]
+fn commitment_binds_the_nonce_and_both_devices() {
+    let (a, b) = ("aa".repeat(32), "bb".repeat(32));
+    let c = pair_commitment(&a, &b, &[7u8; 32]);
+    assert_eq!(c, pair_commitment(&a, &b, &[7u8; 32]));
+    assert_ne!(c, pair_commitment(&a, &b, &[8u8; 32]));
+    assert_ne!(c, pair_commitment(&a, &"cc".repeat(32), &[7u8; 32]));
+    assert_ne!(c, pair_commitment(&"cc".repeat(32), &b, &[7u8; 32]));
+    assert!(parse_nonce("zz").is_none());
+    assert!(parse_nonce(&"ab".repeat(31)).is_none(), "wrong length");
+    assert_eq!(parse_nonce(&"07".repeat(32)), Some([7u8; 32]));
 }
 
 #[test]
@@ -75,15 +142,17 @@ async fn pairing_with_matching_codes_saves_both_sides() {
     let mut b = start("beta").await;
     let session = a.node.request_pair(b.addr()).await.unwrap();
     assert_eq!(session.peer.device_id, b.id());
+    assert!(!session.verified, "found by address: our user has to compare the code too");
     let ev = b.wait_for(|e| matches!(e, Event::PairRequest { .. }), T).await.unwrap();
     let Event::PairRequest { session: sid, peer, code } = ev else { unreachable!() };
     assert_eq!(code, session.code, "both screens show the same code");
-    assert_eq!(code, pair_code(&a.id(), &b.id()));
+    assert_eq!(code.len(), 6);
     assert_eq!(peer.device_id, a.id());
     assert_eq!(peer.name, "alpha");
+    a.node.confirm_pair(&session.session, true);
     b.node.respond_pair(&sid, true);
-    let res = a.wait_for(|e| matches!(e, Event::PairResult { .. }), T).await.unwrap();
-    assert!(matches!(res, Event::PairResult { ok: true, .. }));
+    assert!(pair_result(&mut a).await);
+    assert!(pair_result(&mut b).await, "the accepting side is told too");
 
     assert!(a.node.paired_peers().iter().any(|p| p.device_id == b.id()));
     assert!(b.node.paired_peers().iter().any(|p| p.device_id == a.id()));
@@ -98,24 +167,159 @@ async fn pairing_with_matching_codes_saves_both_sides() {
 async fn rejected_pairing_saves_nothing() {
     let mut a = start("alpha").await;
     let mut b = start("beta").await;
-    a.node.request_pair(b.addr()).await.unwrap();
-    let ev = b.wait_for(|e| matches!(e, Event::PairRequest { .. }), T).await.unwrap();
-    let Event::PairRequest { session, .. } = ev else { unreachable!() };
+    let ours = a.node.request_pair(b.addr()).await.unwrap();
+    let (session, _) = pair_request(&mut b).await;
     b.node.respond_pair(&session, false);
-    let res = a.wait_for(|e| matches!(e, Event::PairResult { .. }), T).await.unwrap();
-    assert!(matches!(res, Event::PairResult { ok: false, .. }));
+    a.node.confirm_pair(&ours.session, true);
+    assert!(!pair_result(&mut a).await);
     assert!(a.node.paired_peers().is_empty());
     assert!(b.node.paired_peers().is_empty());
+}
+
+/// The device we ask may be anything that answered at that address. Its
+/// "accepted" alone must not make us trust it: our user has to confirm too.
+#[tokio::test]
+async fn nothing_is_saved_until_both_users_agree() {
+    let mut a = start("alpha").await;
+    let mut b = start("beta").await;
+    let ours = a.node.request_pair(b.addr()).await.unwrap();
+    let (session, _) = pair_request(&mut b).await;
+    b.node.respond_pair(&session, true);
+    tokio::time::sleep(SHORT).await;
+    assert!(a.node.paired_peers().is_empty(), "the other side accepted, we have not confirmed");
+    assert!(b.node.paired_peers().is_empty(), "we have not confirmed, so the other side waits");
+
+    a.node.confirm_pair(&ours.session, true);
+    assert!(pair_result(&mut a).await);
+    assert!(a.node.paired_peers().iter().any(|p| p.device_id == b.id()));
+    assert!(b.node.paired_peers().iter().any(|p| p.device_id == a.id()));
+}
+
+#[tokio::test]
+async fn cancelling_takes_the_prompt_down_and_saves_nothing() {
+    let mut a = start("alpha").await;
+    let mut b = start("beta").await;
+    let ours = a.node.request_pair(b.addr()).await.unwrap();
+    let (session, _) = pair_request(&mut b).await;
+    a.node.confirm_pair(&ours.session, false);
+    assert!(!pair_result(&mut a).await);
+    assert!(!pair_result(&mut b).await, "the other device closes its prompt");
+    // A late answer on the other side changes nothing.
+    b.node.respond_pair(&session, true);
+    a.node.confirm_pair(&ours.session, true);
+    tokio::time::sleep(SHORT).await;
+    assert!(a.node.paired_peers().is_empty());
+    assert!(b.node.paired_peers().is_empty());
+}
+
+#[tokio::test]
+async fn cancelling_after_confirming_still_cancels() {
+    let mut a = start("alpha").await;
+    let mut b = start("beta").await;
+    let ours = a.node.request_pair(b.addr()).await.unwrap();
+    let (session, _) = pair_request(&mut b).await;
+    a.node.confirm_pair(&ours.session, true);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    a.node.confirm_pair(&ours.session, false);
+    assert!(!pair_result(&mut a).await);
+    assert!(!pair_result(&mut b).await);
+    b.node.respond_pair(&session, true);
+    tokio::time::sleep(SHORT).await;
+    assert!(a.node.paired_peers().is_empty());
+    assert!(b.node.paired_peers().is_empty());
+}
+
+#[tokio::test]
+async fn every_attempt_gets_a_fresh_commitment_that_opens_to_the_code() {
+    let mut b = start("beta").await;
+    let o = outsider();
+    let (s1, c1) = o.start(b.addr()).await;
+    let (s2, c2) = o.start(b.addr()).await;
+    assert_ne!(s1, s2);
+    assert_ne!(c1, c2, "a new nonce per attempt");
+    assert!(b.wait_for(|e| matches!(e, Event::PairRequest { .. }), SHORT).await.is_none(), "nothing shown before the reveal");
+
+    let mine = [5u8; 32];
+    let (status, v) = o.reveal(b.addr(), &s1, &mine).await;
+    assert_eq!(status, 200, "{v}");
+    let theirs = parse_nonce(v["nonce"].as_str().unwrap()).expect("nonce");
+    assert_eq!(pair_commitment(&o.id, &b.id(), &theirs), c1, "the commitment made before our nonce was sent");
+    let (_, code) = pair_request(&mut b).await;
+    assert_eq!(code, pair_code(&o.id, &b.id(), &mine, &theirs));
+
+    // One code per session: learning another one needs a new prompt on the other screen.
+    assert_eq!(o.reveal(b.addr(), &s1, &[6u8; 32]).await.0, 404);
+    assert_eq!(o.reveal(b.addr(), &s2, &[9u8; 32]).await.0, 200);
+    assert_eq!(o.reveal(b.addr(), "no-such-session", &mine).await.0, 404);
+}
+
+#[tokio::test]
+async fn pairing_sessions_belong_to_the_certificate_that_started_them() {
+    let mut b = start("beta").await;
+    let (o, thief) = (outsider(), outsider());
+    let (session, _) = o.start(b.addr()).await;
+    assert_eq!(thief.reveal(b.addr(), &session, &[1u8; 32]).await.0, 404);
+    assert_eq!(o.finish(b.addr(), &session, true).await.0, 404, "no code shown yet, nothing to accept");
+    assert_eq!(o.reveal(b.addr(), &session, &[1u8; 32]).await.0, 200);
+    let (sid, _) = pair_request(&mut b).await;
+    b.node.respond_pair(&sid, true);
+    assert_eq!(thief.finish(b.addr(), &session, true).await.0, 404);
+    assert!(b.node.paired_peers().is_empty());
+    // A hello naming another device is refused outright.
+    let (status, _) = thief.post(b.addr(), "/v1/pair/start", &PairStartBody { hello: o.hello("liar") }).await;
+    assert_eq!(status, 400);
+
+    let (status, v) = o.finish(b.addr(), &session, true).await;
+    assert_eq!((status, v["accepted"].as_bool()), (200, Some(true)));
+    assert!(b.node.paired_peers().iter().any(|p| p.device_id == o.id));
+}
+
+#[tokio::test]
+async fn open_pairing_requests_are_limited_per_address() {
+    let b = start("beta").await;
+    let o = outsider();
+    for _ in 0..MAX_PENDING_PER_IP {
+        o.start(b.addr()).await;
+    }
+    let (status, _) = o.post(b.addr(), "/v1/pair/start", &PairStartBody { hello: o.hello("flood") }).await;
+    assert_eq!(status, 429);
+}
+
+#[tokio::test]
+async fn names_from_strangers_are_cleaned_before_they_are_shown() {
+    let mut b = start("beta").await;
+    let o = outsider();
+    let name = format!("Lap\u{202e}top\n{}", "x".repeat(500));
+    let (_, v) = o.post(b.addr(), "/v1/pair/start", &PairStartBody { hello: o.hello(&name) }).await;
+    assert_eq!(o.reveal(b.addr(), v["session"].as_str().unwrap(), &[1u8; 32]).await.0, 200);
+    let ev = b.wait_for(|e| matches!(e, Event::PairRequest { .. }), T).await.unwrap();
+    let Event::PairRequest { peer, .. } = ev else { unreachable!() };
+    assert!(peer.name.starts_with("Laptop"), "{:?}", peer.name);
+    assert_eq!(peer.name.chars().count(), 64);
+    assert!(!peer.name.chars().any(|c| c.is_control()));
+}
+
+/// AutoSync 0.1.0 asked with a single request and a code anyone could predict.
+#[tokio::test]
+async fn the_old_one_step_pairing_request_is_refused() {
+    let mut b = start("beta").await;
+    let o = outsider();
+    let (status, _) = o.post(b.addr(), "/v1/pair", &PairStartBody { hello: o.hello("old") }).await;
+    assert!(matches!(status, 403 | 404), "{status}");
+    assert!(b.wait_for(|e| matches!(e, Event::PairRequest { .. }), SHORT).await.is_none(), "no prompt");
 }
 
 #[tokio::test]
 async fn unanswered_pairing_expires() {
     let mut a = start("alpha").await;
     let mut b = start_with("beta", |o| o.timing.pair_timeout = Duration::from_millis(300)).await;
-    a.node.request_pair(b.addr()).await.unwrap();
-    assert!(b.wait_for(|e| matches!(e, Event::PairRequest { .. }), T).await.is_some());
-    let res = a.wait_for(|e| matches!(e, Event::PairResult { .. }), T).await.unwrap();
-    assert!(matches!(res, Event::PairResult { ok: false, .. }), "expired request is a refusal");
+    let ours = a.node.request_pair(b.addr()).await.unwrap();
+    let (session, _) = pair_request(&mut b).await;
+    a.node.confirm_pair(&ours.session, true);
+    assert!(!pair_result(&mut a).await, "expired request is a refusal");
+    b.node.respond_pair(&session, true);
+    tokio::time::sleep(SHORT).await;
+    assert!(a.node.paired_peers().is_empty());
     assert!(b.node.paired_peers().is_empty());
 }
 
@@ -123,7 +327,7 @@ async fn unanswered_pairing_expires() {
 async fn unpaired_devices_get_403_on_data_endpoints() {
     let mut a = start("alpha").await;
     let mut b = start("beta").await;
-    let (_d, stranger) = outsider();
+    let stranger = outsider().client;
     for (m, p) in [("POST", "/v1/clip"), ("POST", "/v1/transfers"), ("GET", "/v1/transfers/x/1"), ("DELETE", "/v1/transfers/x")] {
         assert_eq!(status(&stranger, b.addr(), m, p).await, 403, "{m} {p}");
     }
@@ -190,13 +394,15 @@ async fn pairing_from_qr_checks_fingerprint() {
     assert!(a.node.pair_from_qr(&encode_qr(&bad)).await.is_err());
     assert!(b.wait_for(|e| matches!(e, Event::PairRequest { .. }), Duration::from_millis(300)).await.is_none());
 
+    // The QR pinned the certificate: the scanning side needs no second confirmation.
     let session = a.node.pair_from_qr(&qr).await.unwrap();
-    let ev = b.wait_for(|e| matches!(e, Event::PairRequest { .. }), T).await.unwrap();
-    let Event::PairRequest { session: sid, code, .. } = ev else { unreachable!() };
+    assert!(session.verified);
+    let (sid, code) = pair_request(&mut b).await;
     assert_eq!(code, session.code);
     b.node.respond_pair(&sid, true);
-    let res = a.wait_for(|e| matches!(e, Event::PairResult { .. }), T).await.unwrap();
-    assert!(matches!(res, Event::PairResult { ok: true, .. }));
+    assert!(pair_result(&mut a).await);
+    assert!(a.node.paired_peers().iter().any(|p| p.device_id == b.id()));
+    assert!(b.node.paired_peers().iter().any(|p| p.device_id == a.id()));
 }
 
 #[tokio::test]
@@ -206,7 +412,7 @@ async fn busy_port_falls_back_to_a_free_one() {
     let a = start_with("alpha", |o| o.port = Some(busy)).await;
     assert_ne!(a.node.port(), busy);
     assert_ne!(a.node.port(), 0);
-    let (hello, _) = outsider().1.hello(a.addr(), None).await.unwrap();
+    let (hello, _) = outsider().client.hello(a.addr(), None).await.unwrap();
     assert_eq!(hello.port, a.node.port(), "hello advertises the port really used");
     drop(blocker);
 }
