@@ -30,6 +30,9 @@ use crate::types::{
 /// packets that trigger the check can be sent by anyone on the network.
 const MISMATCH_WARN_EVERY: Duration = Duration::from_secs(600);
 
+/// How often `finish` is sent when no answer comes back at all.
+const FINISH_TRIES: u32 = 4;
+
 /// Delays; tests shorten them.
 #[derive(Debug, Clone)]
 pub struct Timing {
@@ -201,6 +204,16 @@ impl Inner {
             PeerInfo { device_id: hello.device_id.clone(), name: hello.name.clone(), platform: hello.platform },
             true,
         );
+        Ok(())
+    }
+
+    /// Removes a paired device (if it is one) and tells the UI.
+    pub fn forget_paired(&self, id: &str) -> Result<()> {
+        if let Some(p) = self.store.peer(id) {
+            self.store.remove_peer(id)?;
+            self.registry.set_paired(PeerInfo { device_id: p.device_id, name: p.name, platform: p.platform }, false);
+            self.emit(Event::PeersChanged);
+        }
         Ok(())
     }
 
@@ -429,16 +442,27 @@ impl Node {
     /// the other screen (`true`) or it does not / they changed their mind.
     pub fn confirm_pair(&self, session: &str, confirmed: bool) {
         let inner = self.inner.clone();
-        let finish = |o: &Outgoing| serde_json::to_vec(&PairFinishBody { session: o.remote_session.clone(), confirmed }).unwrap_or_default();
         if confirmed {
             let Some(o) = inner.pending.confirm_outgoing(session) else { return };
             let session = session.to_string();
-            let body = finish(&o);
+            let body = finish_body(&o, true);
+            let cancel = finish_body(&o, false);
             tokio::spawn(async move {
                 let id = o.peer.device_id.clone();
                 // The other side answers when its user did, at the latest when the code expires.
                 let wait = inner.timing.pair_timeout + inner.timing.request_timeout + Duration::from_secs(5);
-                let res = inner.client.request_with_timeout(o.addr, Some(&id), "POST", "/v1/pair/finish", Some(body), Some(wait)).await;
+                let mut tries = 0;
+                let res = loop {
+                    tries += 1;
+                    let r = inner.client.request_with_timeout(o.addr, Some(&id), "POST", "/v1/pair/finish", Some(body.clone()), Some(wait)).await;
+                    // No answer is not a "no": the other side may have agreed and saved
+                    // us, with only its answer lost. It keeps that answer for a while.
+                    let lost = matches!(r, Err(ClientError::Connect(_) | ClientError::Timeout | ClientError::Tls(_) | ClientError::Http(_)));
+                    if !lost || tries == FINISH_TRIES || !inner.pending.is_outgoing(&session) {
+                        break r;
+                    }
+                    tokio::time::sleep(Duration::from_millis(500) * tries).await;
+                };
                 let theirs = match res {
                     Ok(r) if r.status == 200 => match r.json::<PairResponseBody>() {
                         Ok(PairResponseBody { accepted: true, hello: Some(h) }) if h.device_id == id => Some(h),
@@ -457,14 +481,18 @@ impl Node {
                     }
                     None => false,
                 };
-                inner.emit(Event::PairResult { peer: id, ok });
+                inner.emit(Event::PairResult { peer: id.clone(), ok });
                 inner.emit(Event::PeersChanged);
+                if !ok {
+                    // Best effort: if the other side did save us, it takes that back.
+                    let _ = inner.client.request(o.addr, Some(&id), "POST", "/v1/pair/finish", Some(cancel)).await;
+                }
             });
         } else if let Some(o) = inner.pending.close_outgoing(session) {
             inner.emit(Event::PairResult { peer: o.peer.device_id.clone(), ok: false });
-            let body = finish(&o);
+            let body = finish_body(&o, false);
             tokio::spawn(async move {
-                // Best effort: lets the other device take its prompt down.
+                // Best effort: the other device takes its prompt down, or the pairing back.
                 let _ = inner.client.request(o.addr, Some(&o.peer.device_id), "POST", "/v1/pair/finish", Some(body)).await;
             });
         }
@@ -480,12 +508,7 @@ impl Node {
     }
 
     pub fn unpair(&self, id: &str) -> Result<()> {
-        if let Some(p) = self.inner.store.peer(id) {
-            self.inner.store.remove_peer(id)?;
-            self.inner.registry.set_paired(PeerInfo { device_id: p.device_id, name: p.name, platform: p.platform }, false);
-            self.inner.emit(Event::PeersChanged);
-        }
-        Ok(())
+        self.inner.forget_paired(id)
     }
 
     /// Pinned hello to a paired device at `addr` (also used by discovery).
@@ -576,6 +599,10 @@ impl Node {
             addresses: self.inner.local_addrs(),
         })
     }
+}
+
+fn finish_body(o: &Outgoing, confirmed: bool) -> Vec<u8> {
+    serde_json::to_vec(&PairFinishBody { session: o.remote_session.clone(), confirmed }).unwrap_or_default()
 }
 
 fn bind(ip: IpAddr, port: u16) -> std::io::Result<TcpListener> {

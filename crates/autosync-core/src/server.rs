@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 use crate::events::Event;
 use crate::identity::fingerprint;
 use crate::node::Inner;
-use crate::pairing::{PairFinishBody, PairResponseBody, PairRevealAnswer, PairRevealBody, PairStartBody};
+use crate::pairing::{Completion, PairFinishBody, PairResponseBody, PairRevealAnswer, PairRevealBody, PairStartBody, Progress};
 use crate::types::{ClipItem, DeviceId};
 
 pub type AppState = Arc<Inner>;
@@ -267,6 +267,8 @@ async fn pair_reveal(
 
 /// Pairing, step 3: the caller's user confirmed the code (or backed out).
 /// Answers once our user decided; saves the pairing only if both agreed.
+/// Asked again for a session that already ended in a pairing, it gives the
+/// same answer: the first one may not have arrived.
 async fn pair_finish(
     State(st): State<AppState>,
     Extension(caller): Extension<Caller>,
@@ -276,40 +278,70 @@ async fn pair_finish(
         return (StatusCode::FORBIDDEN, "client certificate required").into_response();
     };
     let gave_up = |st: &AppState| {
-        if st.pending.close(&body.session, &fp).is_some_and(|c| c.shown) {
-            st.emit(Event::PairResult { peer: fp.clone(), ok: false });
+        if let Some(closed) = st.pending.close(&body.session, &fp) {
+            if closed.undo {
+                // We had saved the caller, but it never saved us: our answer did not
+                // reach it, or its user cancelled at that very moment.
+                let name = st.store.peer(&fp).map(|p| p.name).unwrap_or_default();
+                if let Err(e) = st.forget_paired(&fp) {
+                    log::warn!("undo pairing: {e}");
+                }
+                st.emit(Event::Warning {
+                    code: "pair_cancelled".into(),
+                    message: format!("Ghép đôi với \"{name}\" chưa xong: máy đó đã hủy hoặc không nhận được trả lời. Hãy ghép đôi lại."),
+                });
+            }
+            if closed.shown || closed.undo {
+                st.emit(Event::PairResult { peer: fp.clone(), ok: false });
+            }
         }
         refused()
     };
     if !body.confirmed {
         return gave_up(&st);
     }
-    let Some((mut decision, deadline)) = st.pending.decision(&body.session, &fp) else {
-        return (StatusCode::NOT_FOUND, "unknown pairing session").into_response();
-    };
-    let accepted = match tokio::time::timeout_at(deadline, decision.wait_for(|d| d.is_some())).await {
-        Ok(Ok(d)) => *d == Some(true),
-        _ => false,
-    };
-    if !accepted {
-        return gave_up(&st);
+    match st.pending.progress(&body.session, &fp) {
+        None => return (StatusCode::NOT_FOUND, "unknown pairing session").into_response(),
+        Some(Progress::Done) => {}
+        Some(Progress::Waiting(mut decision, deadline)) => {
+            let accepted = match tokio::time::timeout_at(deadline, decision.wait_for(|d| d.is_some())).await {
+                Ok(Ok(d)) => *d == Some(true),
+                _ => false,
+            };
+            if !accepted {
+                return gave_up(&st);
+            }
+        }
     }
-    // A cancel from the caller may have closed the session meanwhile.
-    let Some(closed) = st.pending.close(&body.session, &fp).filter(|c| c.accepted) else {
-        return refused();
-    };
-    let route = SocketAddr::new(caller.remote.ip(), closed.hello.port);
-    let saved = st.save_paired(&closed.hello, closed.cert, Some(route));
-    if saved.is_ok() {
-        st.registry.on_hello(route, &closed.hello, "pair");
-    }
-    st.emit(Event::PairResult { peer: fp, ok: saved.is_ok() });
-    st.emit(Event::PeersChanged);
-    match saved {
-        Ok(()) => Json(PairResponseBody { accepted: true, hello: Some(st.hello()) }).into_response(),
-        Err(e) => {
-            log::error!("save paired peer: {e}");
+    let fresh = !st.is_paired(&fp);
+    let from = caller.remote.ip();
+    let done = st.pending.complete(&body.session, &fp, fresh, st.timing.pair_timeout, |hello, cert| {
+        let route = SocketAddr::new(from, hello.port);
+        match st.save_paired(hello, cert.to_vec(), Some(route)) {
+            Ok(()) => {
+                st.registry.on_hello(route, hello, "pair");
+                true
+            }
+            Err(e) => {
+                log::error!("save paired peer: {e}");
+                false
+            }
+        }
+    });
+    let accepted = || Json(PairResponseBody { accepted: true, hello: Some(st.hello()) }).into_response();
+    match done {
+        Some(Completion::Saved) => {
+            st.emit(Event::PairResult { peer: fp, ok: true });
+            st.emit(Event::PeersChanged);
+            accepted()
+        }
+        // Unless our user removed the device again since.
+        Some(Completion::Already) if st.is_paired(&fp) => accepted(),
+        Some(Completion::Failed) => {
+            st.emit(Event::PairResult { peer: fp, ok: false });
             (StatusCode::INTERNAL_SERVER_ERROR, "storage error").into_response()
         }
+        // A cancel from the caller closed the session meanwhile.
+        _ => refused(),
     }
 }

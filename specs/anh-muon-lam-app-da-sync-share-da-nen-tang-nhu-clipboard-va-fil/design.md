@@ -177,6 +177,7 @@ Máy chưa ghép đôi gọi endpoint "đã ghép đôi" → `403`. Fingerprint 
 4. Người dùng thấy mã khớp → bấm **xác nhận trên A** và **Đồng ý trên B**. A gọi `POST /v1/pair/finish`; B trả `accepted` khi người dùng B đã đồng ý. Chỉ khi **cả hai** đồng ý thì B lưu A và A lưu B. Hủy ở A (`confirmed: false`) làm hộp thoại ở B đóng lại.
 - Vì sao cần số ngẫu nhiên + cam kết: fingerprint là công khai, nên mã chỉ tính từ fingerprint thì kẻ đứng giữa có thể thử hàng triệu chứng chỉ để hai màn hình ra cùng mã. B cam kết `n_B` trước khi biết `n_A` nên không bên nào lái được mã; kẻ đứng giữa (buộc phải dùng chứng chỉ khác với mỗi bên) nhận hai mã không liên quan, và mỗi lần thử lại là một hộp thoại mới hiện lên.
 - Vì sao A cũng phải xác nhận: thứ trả lời ở địa chỉ A chọn có thể là máy khác mạo tên B và tự "đồng ý" ngay. Không có bước xác nhận ở A thì A sẽ tin máy đó.
+- Câu trả lời `accepted` của B có thể mất trên đường về, khi B đã lưu A. Vì vậy B giữ câu trả lời thêm một lúc (thời hạn của mã + 30 giây) và A gọi lại `finish` khi không nhận được gì (tối đa 4 lần). Nếu A vẫn không nhận được, hoặc người dùng A hủy đúng lúc đó, A báo `confirmed: false` và B gỡ máy vừa lưu — không để một bên ghép đôi còn bên kia thì không.
 - QR (desktop hiện, Android quét): chứa `addresses`, `port`, `fingerprint` → Android biết đúng chứng chỉ nên không cần dò máy và **không cần bấm xác nhận ở phía quét** (mã vẫn hiện để người dùng so trên desktop rồi bấm Đồng ý).
 - Bản dùng giao thức `1` (AutoSync 0.1.0) không ghép đôi được với bản mới; máy đã ghép đôi từ trước vẫn đồng bộ bình thường.
 
@@ -262,7 +263,8 @@ Lưu trữ trong thư mục dữ liệu app (Tauri `app_data_dir`): `identity/ce
 | Máy đã ghép đôi không trả lời | 3 lần thất bại → offline; vẫn tiếp tục thử định kỳ mọi địa chỉ đã biết |
 | Fingerprint không khớp | Từ chối kết nối, cảnh báo "Máy X có chứng chỉ lạ — có thể bị giả mạo hoặc đã cài lại app"; cho phép ghép đôi lại |
 | Máy lạ gọi API cần ghép đôi | `403` |
-| Quá nhiều yêu cầu ghép đôi đang chờ (8 tổng, 2 mỗi IP) | `429`; máy gửi báo "thử lại sau" |
+| Quá nhiều yêu cầu ghép đôi đang chờ (8 tổng, 2 mỗi IP) | Một IP đã đủ 2: `429`. Đủ 8: yêu cầu cũ nhất **chưa hiện mã** bị loại để nhường chỗ (muốn giữ chỗ thì phải hiện hộp thoại); cả 8 đều đang hiện mã thì `429`, máy gửi báo "thử lại sau" |
+| Máy gọi hủy hoặc bỏ cuộc sau khi máy nhận đã lưu nó | Máy nhận gỡ máy vừa lưu, báo "ghép đôi chưa xong, hãy ghép đôi lại" |
 | Clipboard nhận được lớn hơn `max_clip_bytes` của máy nhận | Không ghi clipboard/lịch sử; trả `too_large` (hoặc `413` nếu quá xa giới hạn), máy gửi không gửi lại |
 | `origin` của clipboard item không phải máy gửi | `400` |
 | Offer trống, có 2 file trùng đường dẫn, hoặc tổng dung lượng tràn số | Từ chối cả offer, `400` |

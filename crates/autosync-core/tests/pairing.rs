@@ -1,17 +1,21 @@
 mod common;
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use autosync_core::client::{Client, ClientError};
 use autosync_core::identity::Identity;
 use autosync_core::pairing::{
     decode_qr, encode_qr, pair_code, pair_commitment, parse_nonce, PairFinishBody, PairQr, PairRevealBody, PairStartBody,
-    MAX_PENDING_PER_IP,
+    PendingPairs, MAX_PENDING, MAX_PENDING_PER_IP,
 };
 use autosync_core::{Event, Hello, Platform};
 use common::*;
 use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 
 const T: Duration = Duration::from_secs(5);
 const SHORT: Duration = Duration::from_millis(300);
@@ -53,6 +57,56 @@ impl Outsider {
     async fn finish(&self, addr: SocketAddr, session: &str, confirmed: bool) -> (u16, Value) {
         self.post(addr, "/v1/pair/finish", &PairFinishBody { session: session.into(), confirmed }).await
     }
+}
+
+/// TCP relay in front of `to`. After `lose_answers(n)`, whatever the server
+/// says next never reaches the client on the newest connection and the `n - 1`
+/// that follow it. Requests still arrive.
+struct LossyProxy {
+    addr: SocketAddr,
+    seen: Arc<AtomicUsize>,
+    lossy_below: Arc<AtomicUsize>,
+}
+
+impl LossyProxy {
+    fn connections(&self) -> usize {
+        self.seen.load(Ordering::SeqCst)
+    }
+
+    fn lose_answers(&self, n: usize) {
+        self.lossy_below.store(self.connections() - 1 + n, Ordering::SeqCst);
+    }
+}
+
+async fn lossy_proxy(to: SocketAddr) -> LossyProxy {
+    let listener = TcpListener::bind((LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let lossy_below = Arc::new(AtomicUsize::new(0));
+    let (count, lossy) = (seen.clone(), lossy_below.clone());
+    tokio::spawn(async move {
+        loop {
+            let Ok((client, _)) = listener.accept().await else { return };
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            let lossy = lossy.clone();
+            tokio::spawn(async move {
+                let Ok(server) = TcpStream::connect(to).await else { return };
+                let (mut from_client, mut to_client) = client.into_split();
+                let (mut from_server, mut to_server) = server.into_split();
+                let up = tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut from_client, &mut to_server).await;
+                });
+                let mut buf = vec![0u8; 16 * 1024];
+                while let Ok(len) = from_server.read(&mut buf).await {
+                    if len == 0 || n < lossy.load(Ordering::SeqCst) || to_client.write_all(&buf[..len]).await.is_err() {
+                        break;
+                    }
+                }
+                up.abort();
+            });
+        }
+    });
+    LossyProxy { addr, seen, lossy_below }
 }
 
 async fn pair_request(t: &mut TestNode) -> (String, String) {
@@ -283,6 +337,146 @@ async fn open_pairing_requests_are_limited_per_address() {
     }
     let (status, _) = o.post(b.addr(), "/v1/pair/start", &PairStartBody { hello: o.hello("flood") }).await;
     assert_eq!(status, 429);
+}
+
+/// Places are few, because anyone can ask. A device with several addresses
+/// must not be able to hold them all without showing anything on our screen.
+#[test]
+fn a_full_table_makes_room_by_dropping_the_oldest_request_that_shows_nothing() {
+    let p = PendingPairs::default();
+    let me = "bb".repeat(32);
+    let id = |n: usize| format!("{n:064x}");
+    let ip = |n: usize| IpAddr::from([10, 0, 0, n as u8]);
+    let hello = |n: usize| Hello {
+        device_id: id(n),
+        name: format!("d{n}"),
+        platform: Platform::Linux,
+        version: "2/test".into(),
+        port: 1,
+        addresses: vec![],
+    };
+    let start = |n: usize, from: usize| p.start(&id(n), vec![], hello(n), ip(from), &me).map(|a| a.session);
+    let reveal = |session: &str, n: usize| p.reveal(session, &id(n), &"01".repeat(32), &me, Duration::from_secs(60)).is_some();
+
+    // Four addresses take every place, two each.
+    let held: Vec<String> = (0..MAX_PENDING).map(|n| start(n, n / MAX_PENDING_PER_IP).expect("room")).collect();
+    assert!(start(90, 0).is_none(), "an address at its own limit gets nothing more");
+    assert!(reveal(&held[0], 0), "the first one puts a code on the screen");
+
+    // A newcomer still gets in: the oldest request that shows nothing makes room.
+    let newcomer = start(91, 50).expect("room is made");
+    assert!(!reveal(&held[1], 1), "dropped");
+    assert!(reveal(&held[2], 2), "newer ones are untouched");
+    assert!(reveal(&newcomer, 91));
+
+    // Once every place shows a prompt, nothing is pushed out any more.
+    for (n, session) in held.iter().enumerate().skip(3) {
+        assert!(reveal(session, n));
+    }
+    assert!(start(92, 51).is_none());
+}
+
+/// The answer to `finish` can get lost after the other side has saved us.
+/// That must not leave one device paired and the other not.
+#[tokio::test]
+async fn a_lost_answer_to_finish_is_asked_for_again() {
+    let mut a = start("alpha").await;
+    let mut b = start("beta").await;
+    let proxy = lossy_proxy(b.addr()).await;
+    let ours = a.node.request_pair(proxy.addr).await.unwrap();
+    let (session, _) = pair_request(&mut b).await;
+    a.node.confirm_pair(&ours.session, true);
+    // hello, start, reveal, finish: the fourth connection now waits for b's user.
+    assert!(eventually(|| proxy.connections() >= 4, T).await);
+    tokio::time::sleep(SHORT).await;
+    proxy.lose_answers(1);
+    b.node.respond_pair(&session, true);
+    assert!(pair_result(&mut b).await, "b agreed and saved a; its answer went nowhere");
+    assert!(pair_result(&mut a).await, "a asked again and got the same answer");
+    assert!(proxy.connections() >= 5, "over a new connection");
+    assert!(a.node.paired_peers().iter().any(|p| p.device_id == b.id()));
+    assert_eq!(b.node.paired_peers().len(), 1);
+}
+
+/// ... and when asking again does not help either, the side that saved lets go.
+#[tokio::test]
+async fn giving_up_on_a_lost_answer_unpairs_the_side_that_saved() {
+    let mut a = start("alpha").await;
+    let mut b = start("beta").await;
+    let proxy = lossy_proxy(b.addr()).await;
+    let ours = a.node.request_pair(proxy.addr).await.unwrap();
+    let (session, _) = pair_request(&mut b).await;
+    a.node.confirm_pair(&ours.session, true);
+    assert!(eventually(|| proxy.connections() >= 4, T).await);
+    tokio::time::sleep(SHORT).await;
+    // Every try of `finish` loses its answer; the cancel that follows gets through.
+    proxy.lose_answers(4);
+    b.node.respond_pair(&session, true);
+    assert!(pair_result(&mut b).await, "b agreed and saved a");
+    assert!(!pair_result(&mut a).await, "a never heard it");
+    assert!(!pair_result(&mut b).await, "b is told to let go");
+    assert!(a.node.paired_peers().is_empty());
+    assert!(b.node.paired_peers().is_empty());
+}
+
+#[tokio::test]
+async fn finish_gives_its_answer_again_but_only_to_the_same_device() {
+    let mut b = start("beta").await;
+    let (o, thief) = (outsider(), outsider());
+    let (session, _) = o.start(b.addr()).await;
+    assert_eq!(o.reveal(b.addr(), &session, &[1u8; 32]).await.0, 200);
+    let (sid, _) = pair_request(&mut b).await;
+    b.node.respond_pair(&sid, true);
+    assert_eq!(o.finish(b.addr(), &session, true).await.1["accepted"].as_bool(), Some(true));
+    assert!(pair_result(&mut b).await);
+
+    let (status, v) = o.finish(b.addr(), &session, true).await;
+    assert_eq!((status, v["accepted"].as_bool()), (200, Some(true)), "same answer when asked again");
+    assert_eq!(thief.finish(b.addr(), &session, true).await.0, 404);
+    assert_eq!(b.node.paired_peers().len(), 1);
+
+    // Our user removed the device since: asking again is not a way back in.
+    b.node.unpair(&o.id).unwrap();
+    assert_eq!(o.finish(b.addr(), &session, true).await.1["accepted"].as_bool(), Some(false));
+    assert!(b.node.paired_peers().is_empty());
+}
+
+/// The initiator cancels, or gives up waiting for our answer, after we saved it.
+#[tokio::test]
+async fn backing_out_after_the_other_side_agreed_takes_the_pairing_back() {
+    let mut b = start("beta").await;
+    let o = outsider();
+    let (session, _) = o.start(b.addr()).await;
+    assert_eq!(o.reveal(b.addr(), &session, &[1u8; 32]).await.0, 200);
+    let (sid, _) = pair_request(&mut b).await;
+    b.node.respond_pair(&sid, true);
+    assert_eq!(o.finish(b.addr(), &session, true).await.1["accepted"].as_bool(), Some(true));
+    assert!(pair_result(&mut b).await);
+    assert_eq!(b.node.paired_peers().len(), 1);
+
+    assert_eq!(o.finish(b.addr(), &session, false).await.1["accepted"].as_bool(), Some(false));
+    assert!(!pair_result(&mut b).await, "the UI is told the pairing is off");
+    assert!(b.node.paired_peers().is_empty());
+    assert_eq!(status(&o.client, b.addr(), "POST", "/v1/clip").await, 403, "and the device has no access");
+    assert_eq!(o.finish(b.addr(), &session, false).await.0, 200, "saying it twice changes nothing");
+}
+
+#[tokio::test]
+async fn backing_out_of_a_repeated_pairing_keeps_the_earlier_one() {
+    let mut b = start("beta").await;
+    let o = outsider();
+    for again in [false, true] {
+        let (session, _) = o.start(b.addr()).await;
+        assert_eq!(o.reveal(b.addr(), &session, &[1u8; 32]).await.0, 200);
+        let (sid, _) = pair_request(&mut b).await;
+        b.node.respond_pair(&sid, true);
+        assert_eq!(o.finish(b.addr(), &session, true).await.1["accepted"].as_bool(), Some(true));
+        if again {
+            // The device was paired before this round, so there is nothing of this round to take back.
+            o.finish(b.addr(), &session, false).await;
+        }
+    }
+    assert_eq!(b.node.paired_peers().len(), 1);
 }
 
 #[tokio::test]

@@ -16,8 +16,13 @@
 //!
 //! A sends `finish` once its own user confirmed the code (or backed out); B
 //! answers when its user did. The pairing is saved only when both agreed.
+//!
+//! B's "accepted" can get lost on the way, after B has saved A. So B keeps the
+//! answer for a while and A asks again when none arrived; and if A gives up or
+//! cancels after all, B takes the pairing back.
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -43,6 +48,10 @@ pub const MAX_PENDING_PER_IP: usize = 2;
 
 /// `reveal` follows `start` at once on an honest device.
 const REVEAL_WITHIN: Duration = Duration::from_secs(15);
+
+/// How much longer than the code itself a finished pairing keeps answering
+/// `finish`: the initiator may still be waiting for an answer that got lost.
+const FINISH_REPLAY_EXTRA: Duration = Duration::from_secs(30);
 
 pub fn new_nonce() -> Nonce {
     let mut n = [0u8; NONCE_LEN];
@@ -156,6 +165,9 @@ enum Stage {
     Started,
     /// Code on screen; the value is the local user's answer.
     Shown(watch::Sender<Option<bool>>),
+    /// Both agreed and the device is saved. `fresh`: it was not paired before
+    /// this session, so taking the pairing back means removing it.
+    Done { fresh: bool },
 }
 
 struct Incoming {
@@ -166,6 +178,15 @@ struct Incoming {
     nonce: Nonce,
     expires: Instant,
     stage: Stage,
+    /// Order of arrival.
+    seq: u64,
+}
+
+impl Incoming {
+    /// Still waiting for something, so it counts against the limits.
+    fn open(&self) -> bool {
+        !matches!(self.stage, Stage::Done { .. })
+    }
 }
 
 /// `reveal` succeeded: what to show and what to send back.
@@ -175,14 +196,29 @@ pub struct Revealed {
     pub nonce: String,
 }
 
-/// An incoming session that just ended.
+/// Where an incoming session stands when `finish` arrives.
+pub enum Progress {
+    /// The local user's answer (once given) and when the session ends.
+    Waiting(watch::Receiver<Option<bool>>, Instant),
+    /// Finished and saved earlier: the caller is asking again.
+    Done,
+}
+
+/// Result of [`PendingPairs::complete`].
+pub enum Completion {
+    Saved,
+    /// Saved by an earlier `finish` of the same session.
+    Already,
+    /// The pairing could not be stored.
+    Failed,
+}
+
+/// An incoming session that just ended without (or after) pairing.
 pub struct Closed {
-    pub hello: Hello,
-    pub cert: Vec<u8>,
     /// The code was on screen (the UI has a prompt to take down).
     pub shown: bool,
-    /// The local user accepted it.
-    pub accepted: bool,
+    /// The session had saved the device as newly paired: remove it again.
+    pub undo: bool,
 }
 
 /// A pairing this device started.
@@ -206,6 +242,7 @@ struct OutgoingEntry {
 pub struct PendingPairs {
     incoming: Mutex<HashMap<String, Incoming>>,
     outgoing: Mutex<HashMap<String, OutgoingEntry>>,
+    seq: AtomicU64,
 }
 
 impl PendingPairs {
@@ -215,15 +252,24 @@ impl PendingPairs {
         let mut m = self.incoming.lock().unwrap();
         let now = Instant::now();
         m.retain(|_, s| s.expires > now);
-        if m.len() >= MAX_PENDING || m.values().filter(|s| s.from == from).count() >= MAX_PENDING_PER_IP {
+        if m.values().filter(|s| s.open() && s.from == from).count() >= MAX_PENDING_PER_IP {
             return None;
+        }
+        if m.values().filter(|s| s.open()).count() >= MAX_PENDING {
+            // Full. A request that shows nothing yet costs its sender nothing to
+            // keep open, so the oldest of those makes room: to hold a place, a
+            // device has to put a prompt on our screen.
+            let silent = m.iter().filter(|(_, s)| matches!(s.stage, Stage::Started)).min_by_key(|(_, s)| s.seq);
+            let id = silent.map(|(id, _)| id.clone())?;
+            m.remove(&id);
         }
         let nonce = new_nonce();
         let session = uuid::Uuid::new_v4().to_string();
         let commitment = pair_commitment(peer, responder, &nonce);
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         m.insert(
             session.clone(),
-            Incoming { peer: peer.to_string(), cert, hello, from, nonce, expires: now + REVEAL_WITHIN, stage: Stage::Started },
+            Incoming { peer: peer.to_string(), cert, hello, from, nonce, expires: now + REVEAL_WITHIN, stage: Stage::Started, seq },
         );
         Some(PairStartAnswer { session, commitment })
     }
@@ -257,14 +303,47 @@ impl PendingPairs {
         Some(peer)
     }
 
-    /// For `finish`: the local user's answer (once given) and when the session ends.
-    pub fn decision(&self, session: &str, peer: &str) -> Option<(watch::Receiver<Option<bool>>, Instant)> {
+    /// For `finish`: where the session of `peer` stands. `None` before a code was shown.
+    pub fn progress(&self, session: &str, peer: &str) -> Option<Progress> {
         let m = self.incoming.lock().unwrap();
         let s = m.get(session).filter(|s| s.peer == peer && s.expires > Instant::now())?;
         match &s.stage {
-            Stage::Shown(decision) => Some((decision.subscribe(), s.expires)),
+            Stage::Shown(decision) => Some(Progress::Waiting(decision.subscribe(), s.expires)),
+            Stage::Done { .. } => Some(Progress::Done),
             Stage::Started => None,
         }
+    }
+
+    /// Both users agreed: runs `save` and keeps the session as done for the
+    /// code's lifetime `ttl` and a little more, to answer `finish` again.
+    /// `save` runs under the lock, so a cancel from the caller comes either
+    /// before it (nothing is saved) or after it (and is undone by `close`).
+    pub fn complete(
+        &self,
+        session: &str,
+        peer: &str,
+        fresh: bool,
+        ttl: Duration,
+        save: impl FnOnce(&Hello, &[u8]) -> bool,
+    ) -> Option<Completion> {
+        let mut m = self.incoming.lock().unwrap();
+        let now = Instant::now();
+        let s = m.get_mut(session).filter(|s| s.peer == peer && s.expires > now)?;
+        let agreed = match &s.stage {
+            Stage::Done { .. } => return Some(Completion::Already),
+            Stage::Shown(decision) => *decision.borrow() == Some(true),
+            Stage::Started => false,
+        };
+        if !agreed {
+            return None;
+        }
+        if !save(&s.hello, &s.cert) {
+            m.remove(session);
+            return Some(Completion::Failed);
+        }
+        s.stage = Stage::Done { fresh };
+        s.expires = now + ttl + FINISH_REPLAY_EXTRA;
+        Some(Completion::Saved)
     }
 
     /// Ends an incoming session of `peer`. `Some` exactly once per session.
@@ -274,11 +353,11 @@ impl PendingPairs {
             return None;
         }
         let s = m.remove(session)?;
-        let (shown, accepted) = match &s.stage {
-            Stage::Shown(decision) => (true, *decision.borrow() == Some(true) && s.expires > Instant::now()),
-            Stage::Started => (false, false),
-        };
-        Some(Closed { hello: s.hello, cert: s.cert, shown, accepted })
+        Some(match s.stage {
+            Stage::Started => Closed { shown: false, undo: false },
+            Stage::Shown(_) => Closed { shown: true, undo: false },
+            Stage::Done { fresh } => Closed { shown: false, undo: fresh && s.expires > Instant::now() },
+        })
     }
 
     /// Registers a pairing this device started; returns its local session id.
@@ -297,6 +376,11 @@ impl PendingPairs {
         let o = m.get_mut(session).filter(|o| !o.confirmed && o.expires > Instant::now())?;
         o.confirmed = true;
         Some(o.info.clone())
+    }
+
+    /// Not ended yet (by an answer or by the local user).
+    pub fn is_outgoing(&self, session: &str) -> bool {
+        self.outgoing.lock().unwrap().contains_key(session)
     }
 
     /// Ends an outgoing session. `Some` exactly once: whoever gets it reports the result.
